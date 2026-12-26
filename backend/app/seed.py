@@ -1,11 +1,35 @@
+import os
 from datetime import datetime, timedelta, timezone
+
 from sqlalchemy.orm import Session
-from .db import Commodity, PriceObservation, PriceSource
-from .analytics import detect_price_outliers, compute_source_confidence
+
+from .auth import hash_password
+from .db import Commodity, PriceObservation, PriceSource, User
+from .services import recompute_outliers_and_confidence
+
+
+def _seed_demo_users(db: Session) -> None:
+    if db.query(User).count() > 0:
+        return
+    op_pw = os.getenv("SEED_OPERATOR_PASSWORD", "OperatorPass123!")
+    admin_pw = os.getenv("SEED_ADMIN_PASSWORD", "AdminPass123!")
+    db.add_all(
+        [
+            User(username="operator", password_hash=hash_password(op_pw), role="OPERATOR"),
+            User(username="admin", password_hash=hash_password(admin_pw), role="ADMIN"),
+        ]
+    )
+    db.flush()
 
 
 def seed_database(db: Session) -> None:
+    if os.getenv("SEED_DEMO_ON_START", "true").lower() not in ("1", "true", "yes"):
+        return
+
+    _seed_demo_users(db)
+
     if db.query(PriceObservation).count() > 0:
+        db.commit()
         return
 
     commodities = [
@@ -45,7 +69,6 @@ def seed_database(db: Session) -> None:
             for r_idx, (region, offset) in enumerate(region_offsets.items()):
                 src = sources[(day_offset + r_idx) % len(sources)]
                 price = round(base + offset + (day_offset * 0.02), 2)
-                # Inject realistic outlier spikes for anomaly detection demo
                 if day_offset == 5 and comm.canonical_name == "Cooking Oil" and region == "West":
                     price = 7.95
                 if day_offset == 4 and comm.canonical_name == "Wheat Flour" and region == "South":
@@ -68,29 +91,5 @@ def seed_database(db: Session) -> None:
 
     db.add_all(observations)
     db.flush()
-
-    # Run outlier detection across seeded observations
-    rows = [
-        {
-            "id": o.id,
-            "commodity_id": o.commodity_id,
-            "normalized_price": o.normalized_price,
-        }
-        for o in observations
-    ]
-    analyzed = detect_price_outliers(rows)
-    by_id = {r["id"]: r for r in analyzed}
-    for obs in observations:
-        res = by_id.get(obs.id)
-        if res:
-            obs.is_outlier = bool(res["is_outlier"])
-            obs.outlier_score = float(res["outlier_score"])
-
-    # Update source confidence based on outlier ratio
-    for src in sources:
-        src_obs = [o for o in observations if o.source_id == src.id]
-        if src_obs:
-            ratio = sum(1 for o in src_obs if o.is_outlier) / len(src_obs)
-            src.confidence_score = compute_source_confidence(src.source_type, ratio)
-
+    recompute_outliers_and_confidence(db)
     db.commit()

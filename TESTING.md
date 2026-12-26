@@ -1,22 +1,17 @@
 # PriceWatch — Testing Guide
 
-## Backend Tests (Pytest)
-
+## Backend Tests (Pytest + Coverage against TimescaleDB)
 ```bash
-source /tmp/pricewatch-venv/bin/activate
 cd backend
-set -a && source ../.env && set +a
-PYTHONPATH=. pytest -v
+PYTHONPATH=.:tests DATABASE_URL=postgresql+psycopg://pricewatch:pricewatch_dev_password@127.0.0.1:15607/pricewatch \
+JWT_SECRET=test-secret-key-minimum-32-bytes-long SEED_DEMO_ON_START=true \
+pytest tests -v --cov=app --cov-report=term-missing
 ```
+Latest verified run: **10 passed, 90% coverage** (`test_auth_and_security.py` + `test_pricewatch.py`).
 
-Verified result: `3 passed`.
-
-## Frontend Build & Playwright E2E
-
+## Frontend E2E Tests (Playwright)
 ```bash
 cd frontend
-npx svelte-kit sync && npm run build
-npx playwright test --reporter=list
+PLAYWRIGHT_BASE_URL=http://127.0.0.1:13207 npx playwright test
 ```
-
-Verified result: `1 passed (3.0s)`.
+Latest verified run: **1 passed (14.4s)** covering login/RBAC, region filtering + CSV export URL, price ingestion, reload persistence, outlier scan, and desktop/tablet/mobile responsive viewports.
