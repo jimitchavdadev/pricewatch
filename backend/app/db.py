@@ -1,11 +1,14 @@
+import logging
 import os
 from datetime import datetime, timezone
+
 from sqlalchemy import (
     Boolean,
     Column,
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     create_engine,
@@ -13,14 +16,37 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql+psycopg://pricewatch:pricewatch_dev_password@127.0.0.1:15607/pricewatch",
-)
+logger = logging.getLogger("pricewatch.db")
 
+
+def _get_database_url() -> str:
+    url = os.getenv("DATABASE_URL")
+    if url:
+        return url
+    if os.getenv("PRICEWATCH_ENV", "development").lower() == "production":
+        raise RuntimeError("DATABASE_URL environment variable is required in production.")
+    return "postgresql+psycopg://pricewatch:pricewatch_dev_password@127.0.0.1:15607/pricewatch"
+
+
+DATABASE_URL = _get_database_url()
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String(64), unique=True, nullable=False, index=True)
+    password_hash = Column(String(256), nullable=False)
+    role = Column(String(20), nullable=False, default="OPERATOR")
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
 
 
 class Commodity(Base):
@@ -38,13 +64,17 @@ class PriceSource(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(120), unique=True, nullable=False)
-    source_type = Column(String(40), nullable=False)  # wholesale, retail, government, crowd
+    source_type = Column(String(40), nullable=False)
     confidence_score = Column(Float, nullable=False, default=0.85)
     observations = relationship("PriceObservation", back_populates="source")
 
 
 class PriceObservation(Base):
     __tablename__ = "price_observations"
+    __table_args__ = (
+        Index("ix_obs_commodity_observed", "commodity_id", "observed_at"),
+        Index("ix_obs_region_observed", "region", "observed_at"),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     observed_at = Column(
@@ -79,9 +109,8 @@ def init_db() -> None:
                     "if_not_exists => TRUE, migrate_data => TRUE);"
                 )
             )
-        except Exception:
-            # Non-Timescale Postgres fallback for local unit tests
-            pass
+        except Exception as exc:
+            logger.warning("TimescaleDB hypertable initialization skipped: %s", exc)
 
 
 def get_db():

@@ -1,4 +1,5 @@
 import io
+import math
 import re
 from typing import Any
 
@@ -7,16 +8,18 @@ import pandas as pd
 import plotly.graph_objects as go
 from sklearn.ensemble import IsolationForest
 
-CANONICAL_PRODUCTS = {
-    "rice": ("Basmati & Long-Grain Rice", "Grains", "kg"),
-    "basmati": ("Basmati & Long-Grain Rice", "Grains", "kg"),
-    "wheat": ("Wheat Flour", "Grains", "kg"),
-    "flour": ("Wheat Flour", "Grains", "kg"),
-    "oil": ("Cooking Oil", "Oils & Fats", "L"),
-    "sunflower": ("Cooking Oil", "Oils & Fats", "L"),
-    "milk": ("Fresh Whole Milk", "Dairy", "L"),
-    "sugar": ("Refined Cane Sugar", "Pantry", "kg"),
-}
+# Ordered from most specific phrases/tokens to general tokens
+CANONICAL_RULES: list[tuple[tuple[str, ...], tuple[str, str, str]]] = [
+    (("rice", "flour"), ("Wheat Flour", "Grains", "kg")),
+    (("basmati",), ("Basmati & Long-Grain Rice", "Grains", "kg")),
+    (("rice",), ("Basmati & Long-Grain Rice", "Grains", "kg")),
+    (("wheat",), ("Wheat Flour", "Grains", "kg")),
+    (("flour",), ("Wheat Flour", "Grains", "kg")),
+    (("sunflower",), ("Cooking Oil", "Oils & Fats", "L")),
+    (("oil",), ("Cooking Oil", "Oils & Fats", "L")),
+    (("milk",), ("Fresh Whole Milk", "Dairy", "L")),
+    (("sugar",), ("Refined Cane Sugar", "Pantry", "kg")),
+]
 
 UNIT_MULTIPLIERS = {
     "kg": 1.0,
@@ -29,24 +32,42 @@ UNIT_MULTIPLIERS = {
     "ml": 0.001,
     "500ml": 0.5,
 }
+LIQUID_UNITS = {"l", "liter", "ml", "500ml"}
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _neutralize_csv_cell(value: Any) -> Any:
+    """Prevent CSV spreadsheet formula injection on string cells."""
+    if not isinstance(value, str):
+        return value
+    stripped = value.lstrip(" ")
+    if value.startswith(FORMULA_PREFIXES) or stripped.startswith(FORMULA_PREFIXES):
+        return f"'{value}"
+    return value
 
 
 def normalize_product_and_price(raw_name: str, raw_price: float, raw_unit: str) -> dict[str, Any]:
-    cleaned = re.sub(r"[^a-z0-9\s]", " ", raw_name.lower()).strip()
+    if not math.isfinite(raw_price) or raw_price <= 0:
+        raise ValueError("raw_price must be a finite positive number")
+
+    unit_key = raw_unit.strip().lower().replace(" ", "")
+    if unit_key not in UNIT_MULTIPLIERS:
+        raise ValueError(f"Unsupported raw_unit '{raw_unit}'. Allowed: {', '.join(sorted(UNIT_MULTIPLIERS))}")
+
+    tokens = set(re.findall(r"[a-z0-9]+", raw_name.lower()))
     canonical_name = raw_name.strip().title()
     category = "Essentials"
-    standard_unit = "kg"
+    standard_unit = "L" if unit_key in LIQUID_UNITS else "kg"
 
-    for keyword, (canon, cat, std_unit) in CANONICAL_PRODUCTS.items():
-        if keyword in cleaned:
+    for required_tokens, (canon, cat, std_unit) in CANONICAL_RULES:
+        if all(tok in tokens for tok in required_tokens):
             canonical_name = canon
             category = cat
             standard_unit = std_unit
             break
 
-    unit_key = raw_unit.lower().replace(" ", "")
-    multiplier = UNIT_MULTIPLIERS.get(unit_key, 1.0)
-    normalized_price = round(float(raw_price) / multiplier, 2) if multiplier > 0 else round(float(raw_price), 2)
+    multiplier = UNIT_MULTIPLIERS[unit_key]
+    normalized_price = round(float(raw_price) / multiplier, 2)
 
     return {
         "canonical_name": canonical_name,
@@ -76,10 +97,12 @@ def detect_price_outliers(records: list[dict[str, Any]]) -> list[dict[str, Any]]
     df["is_outlier"] = False
     df["outlier_score"] = 0.0
 
-    for commodity_id, grp in df.groupby("commodity_id"):
+    for _, grp in df.groupby("commodity_id"):
         if len(grp) < 4:
             continue
         prices = grp["normalized_price"].values.reshape(-1, 1)
+        if not np.all(np.isfinite(prices)):
+            continue
         median = float(np.median(prices))
         mad = float(np.median(np.abs(prices - median))) or max(median * 0.1, 0.05)
 
@@ -90,8 +113,7 @@ def detect_price_outliers(records: list[dict[str, Any]]) -> list[dict[str, Any]]
         for idx, pred, rscore in zip(grp.index, preds, raw_scores):
             price_val = float(df.loc[idx, "normalized_price"])
             robust_z = abs(price_val - median) / (1.4826 * mad)
-            flagged = bool(pred == -1 and robust_z > 2.2)
-            df.loc[idx, "is_outlier"] = flagged
+            df.loc[idx, "is_outlier"] = bool(pred == -1 and robust_z > 2.2)
             df.loc[idx, "outlier_score"] = round(float(rscore), 3)
 
     return df.to_dict(orient="records")
@@ -151,7 +173,7 @@ def build_regional_summary_and_plotly(records: list[dict[str, Any]]) -> dict[str
 
 def export_observations_csv(records: list[dict[str, Any]]) -> str:
     if not records:
-        return "observed_at,commodity,region,source,normalized_price,is_outlier,outlier_score\n"
+        return "observed_at,commodity_name,region,source_name,normalized_price,is_outlier,outlier_score\n"
     df = pd.DataFrame(records)[
         [
             "observed_at",
@@ -162,7 +184,9 @@ def export_observations_csv(records: list[dict[str, Any]]) -> str:
             "is_outlier",
             "outlier_score",
         ]
-    ]
+    ].copy()
+    for col in ("observed_at", "commodity_name", "region", "source_name"):
+        df[col] = df[col].map(_neutralize_csv_cell)
     buf = io.StringIO()
     df.to_csv(buf, index=False)
     return buf.getvalue()
